@@ -1,0 +1,299 @@
+name: Free iOS Simulator Preview
+
+run-name: "iPhone Simulator Preview #${{ github.run_number }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_path:
+        description: Project folder relative to repository root
+        required: true
+        default: .
+        type: string
+      scheme:
+        description: Xcode scheme or app target (leave empty for automatic detection)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  simulator-preview:
+    name: Run app in iPhone Simulator and capture every screen
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Detect Xcode project
+        id: detect
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ inputs.project_path }}
+          REQUESTED_SCHEME: ${{ inputs.scheme }}
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/$PROJECT_PATH"
+          IOS_DIR="$ROOT"
+          if [[ -d "$ROOT/ios" ]]; then IOS_DIR="$ROOT/ios"; fi
+          if [[ -d "$ROOT/iosApp" && "$PROJECT_PATH" == "." ]]; then IOS_DIR="$ROOT/iosApp"; fi
+
+          WORKSPACE=$(find "$IOS_DIR" -maxdepth 4 -name '*.xcworkspace' -not -path '*/xcshareddata/*' -not -path '*/*.xcodeproj/*' -not -path '*/Pods/*' -print -quit)
+          APP_PROJECT=$(find "$IOS_DIR" -maxdepth 4 -name '*.xcodeproj' -not -path '*/Pods/*' -print -quit)
+          if [[ -z "$APP_PROJECT" ]]; then
+            echo "No .xcodeproj found under $IOS_DIR" >&2
+            exit 1
+          fi
+          echo "ios_dir=$IOS_DIR" >> "$GITHUB_OUTPUT"
+          echo "workspace=$WORKSPACE" >> "$GITHUB_OUTPUT"
+          echo "app_project=$APP_PROJECT" >> "$GITHUB_OUTPUT"
+
+      - name: Install CocoaPods dependencies
+        shell: bash
+        env:
+          IOS_DIR: ${{ steps.detect.outputs.ios_dir }}
+        run: |
+          if [[ -f "$IOS_DIR/Podfile" ]]; then
+            pod install --project-directory="$IOS_DIR"
+          fi
+
+      - name: Add UI test target that visits every screen and button
+        shell: bash
+        env:
+          APP_PROJECT: ${{ steps.detect.outputs.app_project }}
+          REQUESTED_SCHEME: ${{ inputs.scheme }}
+        run: |
+          set -euo pipefail
+          TESTS_DIR="$(dirname "$APP_PROJECT")/PreviewUITests"
+          mkdir -p "$TESTS_DIR"
+          cat > "$TESTS_DIR/ScreenshotTests.swift" <<'SWIFT'
+          import XCTest
+
+          final class ScreenshotTests: XCTestCase {
+              var app: XCUIApplication!
+              let dir: String = ProcessInfo.processInfo.environment["SHOT_DIR"] ?? NSTemporaryDirectory()
+
+              override func setUp() {
+                  continueAfterFailure = true
+                  app = XCUIApplication()
+                  try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                  addUIInterruptionMonitor(withDescription: "system alerts") { alert in
+                      for name in ["Allow", "OK", "Allow While Using App", "Allow Once", "Continue"] {
+                          if alert.buttons[name].exists { alert.buttons[name].tap(); return true }
+                      }
+                      return false
+                  }
+              }
+
+              func pause(_ s: Double) { Thread.sleep(forTimeInterval: s) }
+              func relaunch() { app.terminate(); app.launch(); pause(2.5); app.tap() }
+
+              func clean(_ s: String) -> String {
+                  s.replacingOccurrences(of: "|", with: " ").replacingOccurrences(of: "\n", with: " ")
+              }
+
+              func shot(_ file: String, _ desc: String) {
+                  pause(1)
+                  let s = XCUIScreen.main.screenshot()
+                  let base = URL(fileURLWithPath: dir)
+                  try? s.pngRepresentation.write(to: base.appendingPathComponent(file + ".png"))
+                  let a = XCTAttachment(screenshot: s); a.name = file; a.lifetime = .keepAlways; add(a)
+                  let line = "\(file)|\(clean(desc))\n"
+                  let idx = base.appendingPathComponent("index.txt")
+                  if let h = try? FileHandle(forWritingTo: idx) {
+                      h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+                  } else {
+                      try? line.write(to: idx, atomically: true, encoding: .utf8)
+                  }
+              }
+
+              func tabNames() -> [String] { app.tabBars.buttons.allElementsBoundByIndex.map { $0.label } }
+              func openScreen(_ tab: String?) {
+                  relaunch()
+                  if let tab = tab {
+                      let b = app.tabBars.buttons[tab]
+                      if b.waitForExistence(timeout: 5) { b.tap() }
+                      pause(1.5)
+                  }
+              }
+              func buttons(excluding tabs: [String]) -> XCUIElementQuery {
+                  app.buttons.matching(NSPredicate(format: "NOT (label IN %@)", tabs))
+              }
+              func fillAlertIfAny() {
+                  let tf = app.alerts.textFields.firstMatch
+                  if tf.exists { tf.tap(); tf.typeText("test") }
+              }
+
+              func crawl(tab: String?, prefix: String, tabs: [String]) {
+                  let name = tab ?? "Main"
+                  openScreen(tab)
+                  shot("\(prefix)-00-main", "[\(name)] الصفحة")
+
+                  let nb = min(buttons(excluding: tabs).count, 10)
+                  for i in 0..<nb {
+                      openScreen(tab)
+                      let b = buttons(excluding: tabs).element(boundBy: i)
+                      guard b.exists, b.isHittable else { continue }
+                      let label = b.label
+                      b.tap(); pause(1)
+                      shot(String(format: "\(prefix)-btn%02d", i + 1), "[\(name)] زر: \(label)")
+                      if app.alerts.textFields.firstMatch.exists {
+                          fillAlertIfAny()
+                          shot(String(format: "\(prefix)-btn%02d-input", i + 1), "[\(name)] نافذة إدخال: \(label)")
+                      }
+                  }
+
+                  let nc = min(app.cells.count, 4)
+                  for i in 0..<nc {
+                      openScreen(tab)
+                      let c = app.cells.element(boundBy: i)
+                      guard c.exists, c.isHittable else { continue }
+                      let label = c.label
+                      c.tap(); pause(1.5)
+                      shot(String(format: "\(prefix)-row%02d", i + 1), "[\(name)] صف: \(label)")
+                  }
+
+                  openScreen(tab)
+                  app.swipeUp(); pause(0.5)
+                  shot("\(prefix)-scroll", "[\(name)] بعد التمرير")
+              }
+
+              func testCrawlEveryScreen() {
+                  relaunch()
+                  shot("00-launch", "شاشة البداية")
+                  let tabs = tabNames()
+                  if tabs.isEmpty {
+                      crawl(tab: nil, prefix: "s1", tabs: [])
+                  } else {
+                      for (ti, tab) in tabs.enumerated() {
+                          crawl(tab: tab, prefix: "t\(ti + 1)", tabs: tabs)
+                      }
+                  }
+              }
+          }
+          SWIFT
+
+          ruby - <<'RUBY'
+          require 'xcodeproj'
+          proj_path = ENV['APP_PROJECT']
+          proj = Xcodeproj::Project.open(proj_path)
+          apps = proj.targets.select { |t| t.respond_to?(:product_type) && t.product_type == 'com.apple.product-type.application' }
+          app = apps.find { |t| t.name == ENV['REQUESTED_SCHEME'] } || apps.first
+          abort 'No application target found' unless app
+
+          group = proj.main_group.new_group('PreviewUITests', 'PreviewUITests')
+          ref = group.new_file('ScreenshotTests.swift')
+          ui = proj.new_target(:ui_test_bundle, 'PreviewUITests', :ios, '15.0')
+          ui.add_dependency(app)
+          ui.add_file_references([ref])
+          ui.build_configurations.each do |c|
+            s = c.build_settings
+            s['TEST_TARGET_NAME'] = app.name
+            s['GENERATE_INFOPLIST_FILE'] = 'YES'
+            s['PRODUCT_BUNDLE_IDENTIFIER'] = 'preview.uitests.runner'
+            s['SWIFT_VERSION'] = '5.0'
+            s['CODE_SIGNING_ALLOWED'] = 'NO'
+          end
+
+          scheme = Xcodeproj::XCScheme.new
+          scheme.add_build_target(app)
+          scheme.add_test_target(ui)
+          scheme.set_launch_target(app)
+          scheme.save_as(proj_path, 'PreviewUI', true)
+          proj.save
+          puts "UI test target added for app target: #{app.name}"
+          RUBY
+
+      - name: Boot iPhone Simulator
+        id: boot
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys
+          data=json.load(sys.stdin)
+          devices=[d for g in data["devices"].values() for d in g if d["isAvailable"] and d["name"].startswith("iPhone")]
+          print(devices[0]["udid"] if devices else "")
+          ')
+          [[ -n "$DEVICE_ID" ]] || { echo "No available iPhone simulator" >&2; exit 1; }
+          echo "device_id=$DEVICE_ID" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$DEVICE_ID" || true
+          xcrun simctl bootstatus "$DEVICE_ID" -b
+
+      - name: Run the UI tests
+        shell: bash
+        env:
+          DEVICE_ID: ${{ steps.boot.outputs.device_id }}
+          WORKSPACE: ${{ steps.detect.outputs.workspace }}
+          APP_PROJECT: ${{ steps.detect.outputs.app_project }}
+          TEST_RUNNER_SHOT_DIR: ${{ github.workspace }}/Screenshots
+        run: |
+          rm -rf "$GITHUB_WORKSPACE/Screenshots"; mkdir -p "$GITHUB_WORKSPACE/Screenshots"
+          DERIVED="$RUNNER_TEMP/SimulatorBuild"
+          if [[ -n "$WORKSPACE" ]]; then CONTAINER=(-workspace "$WORKSPACE"); else CONTAINER=(-project "$APP_PROJECT"); fi
+          set +e
+          xcodebuild test "${CONTAINER[@]}" -scheme PreviewUI \
+            -destination "id=$DEVICE_ID" -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO > "$GITHUB_WORKSPACE/test.log" 2>&1
+          echo "xcodebuild exit code: $?"
+          grep -E "error:|Test Case.*(passed|failed)" "$GITHUB_WORKSPACE/test.log" | sort -u | head -30
+          ls "$GITHUB_WORKSPACE/Screenshots" | head -100
+          exit 0
+
+      - name: Fallback - launch the app and take one screenshot
+        shell: bash
+        env:
+          DEVICE_ID: ${{ steps.boot.outputs.device_id }}
+        run: |
+          OUT="$GITHUB_WORKSPACE/Screenshots"
+          if ls "$OUT"/*.png >/dev/null 2>&1; then exit 0; fi
+          APP=$(find "$RUNNER_TEMP/SimulatorBuild/Build/Products" -type d -name '*.app' -path '*iphonesimulator*' -not -name '*Tests*' -not -name '*Runner*' -print -quit)
+          [[ -n "$APP" ]] || { echo "Built .app not found"; exit 0; }
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")
+          xcrun simctl install "$DEVICE_ID" "$APP"
+          xcrun simctl launch "$DEVICE_ID" "$BUNDLE_ID"
+          sleep 12
+          xcrun simctl io "$DEVICE_ID" screenshot "$OUT/00-launch.png"
+          echo "00-launch|شاشة البداية (لقطة احتياطية)" > "$OUT/index.txt"
+
+      - name: Shrink images and build gallery README
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE/Screenshots" || exit 0
+          for f in *.png; do [[ -f "$f" ]] && sips --resampleWidth 600 "$f" >/dev/null || true; done
+          python3 - <<'PY'
+          import os
+          rows = []
+          if os.path.exists("index.txt"):
+              rows = [l.rstrip("\n").split("|", 1) for l in open("index.txt", encoding="utf-8") if "|" in l]
+          out = ["# لقطات التطبيق\n", "تُنشأ تلقائياً من محاكي iPhone وتُحدَّث مع كل تشغيل.\n"]
+          for f, desc in rows:
+              if os.path.exists(f + ".png"):
+                  out.append(f"### {desc}\n<img src=\"{f}.png\" width=\"260\">\n")
+          open("README.md", "w", encoding="utf-8").write("\n".join(out))
+          PY
+
+      - name: Save screenshots inside the repository
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f Screenshots
+          if git diff --cached --quiet; then echo "No screenshot changes"; exit 0; fi
+          git commit -m "Update app screenshots from simulator"
+          git push || (git pull --rebase && git push)
+
+      - name: Upload logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPhone-Simulator-Preview-${{ github.run_number }}
+          path: |
+            Screenshots
+            test.log
+          if-no-files-found: warn
+          retention-days: 7
