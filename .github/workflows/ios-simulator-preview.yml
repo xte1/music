@@ -195,6 +195,11 @@ jobs:
             s['TEST_TARGET_NAME'] = app.name
             s['GENERATE_INFOPLIST_FILE'] = 'YES'
             s['PRODUCT_BUNDLE_IDENTIFIER'] = 'preview.uitests.runner'
+            # Give the test bundle a real product name; without it Xcode may
+            # emit Runner.app/PlugIns/.xctest and fail with duplicate outputs.
+            s['PRODUCT_NAME'] = '$(TARGET_NAME)'
+            s['PRODUCT_MODULE_NAME'] = 'PreviewUITests'
+            s['WRAPPER_EXTENSION'] = 'xctest'
             s['SWIFT_VERSION'] = '5.0'
             s['CODE_SIGNING_ALLOWED'] = 'NO'
           end
@@ -240,7 +245,7 @@ jobs:
             -destination "id=$DEVICE_ID" -derivedDataPath "$DERIVED" \
             CODE_SIGNING_ALLOWED=NO > "$GITHUB_WORKSPACE/test.log" 2>&1
           echo "xcodebuild exit code: $?"
-          grep -E "error:|Test Case.*(passed|failed)" "$GITHUB_WORKSPACE/test.log" | sort -u | head -30
+          grep -E "error:|Multiple commands produce|Test Case.*(passed|failed)" "$GITHUB_WORKSPACE/test.log" | tail -80 || true
           ls "$GITHUB_WORKSPACE/Screenshots" | head -100
           exit 0
 
